@@ -33,14 +33,17 @@ session_abort();
 ```
 
 `releaseLock($sessionId)` atomically checks that this process still owns the lock, resets `lock` to zero,
-and removes `pid`. It leaves session data, the `writes` counter, other hash fields, and the current Redis
-TTL unchanged. It returns `true` when the lock was released, or `false` if the handler has no active lock,
-ownership has changed, or Redis reports an error (which is logged). It does not create missing sessions.
-After checking ownership, the handler skips further writes until the next `read()`.
+and removes `pid`. It leaves session data, the `writes` counter and other hash fields unchanged, and puts
+back the Redis TTL the session had before `read()` set its temporary six-hour expiration, less the time
+elapsed since. A session that had no TTL, such as one this request created, keeps the six-hour expiration.
+It returns `true` when the lock was released, or `false` if the handler has no active lock, ownership has
+changed, or Redis reports an error (which is logged). It does not create missing sessions. After checking
+ownership, the handler skips further writes until the next `read()`.
 
-For callers such as `Varien::_refuseSession()`, use this sequence in place of `session_write_close()`.
-`session_abort()` alone closes the handler without releasing its Redis lock. The TTL preserved here is
-the TTL at the time of release; `read()` sets a temporary six-hour expiration when opening a session.
+Use this sequence in place of `session_write_close()` when a request must not change the session, for
+example when it fails validation. `session_abort()` alone closes the handler without releasing its Redis
+lock. Without locking (read-only or `disable_locking`), there is no lock to release, and the session keeps
+the six-hour expiration from `read()`.
 
 ### Compression ##
 

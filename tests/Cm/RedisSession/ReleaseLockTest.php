@@ -7,6 +7,8 @@ use PHPUnit\Framework\TestCase;
 
 class ReleaseLockTest extends TestCase
 {
+    private const TTL = 120000;
+
     private $config;
     private $logger;
     private $handler;
@@ -37,14 +39,13 @@ class ReleaseLockTest extends TestCase
     {
         $this->seedAndRead();
         $before = $this->redis->hGetAll($this->key);
-        $ttl = $this->redis->pTtl($this->key);
 
         $this->assertTrue($this->handler->releaseLock($this->sessionId));
         $expected = $before;
         $expected['lock'] = '0';
         unset($expected['pid']);
         $this->assertEquals($expected, $this->redis->hGetAll($this->key));
-        $this->assertTtlPreserved($ttl);
+        $this->assertTtlRestored();
 
         $this->assertFalse($this->handler->releaseLock($this->sessionId));
         $this->assertTrue($this->handler->write($this->sessionId, 'discarded'));
@@ -135,13 +136,24 @@ class ReleaseLockTest extends TestCase
         );
     }
 
-    public function testReleasePreservesAPersistentSession()
+    public function testReleaseKeepsTheTemporaryExpirationOfASessionWithoutTtl()
     {
-        $this->seedAndRead();
-        $this->redis->persist($this->key);
+        $this->redis->hMSet($this->key, array('data' => 'stored', 'writes' => 7));
+        $this->assertSame('stored', $this->handler->read($this->sessionId));
+        $ttl = $this->redis->pTtl($this->key);
 
         $this->assertTrue($this->handler->releaseLock($this->sessionId));
-        $this->assertSame(-1, $this->redis->pTtl($this->key));
+        $this->assertTtlPreserved($ttl);
+    }
+
+    public function testReleaseDoesNotRestoreTheTtlOfALockItNoLongerOwns()
+    {
+        $this->seedAndRead();
+        $this->redis->hSet($this->key, 'pid', 'another-host|123');
+        $ttl = $this->redis->pTtl($this->key);
+
+        $this->assertFalse($this->handler->releaseLock($this->sessionId));
+        $this->assertTtlPreserved($ttl);
     }
 
     public function testReleaseSelectsTheConfiguredDatabase()
@@ -193,12 +205,11 @@ class ReleaseLockTest extends TestCase
         session_cache_limiter('');
         $data = 'value|s:6:"stored";';
         $this->redis->hMSet($this->key, array('data' => $data, 'writes' => 7));
+        $this->redis->pExpire($this->key, self::TTL);
         session_set_save_handler($this->handler, true);
         session_id($this->sessionId);
         $this->assertTrue(session_start());
         $_SESSION['value'] = 'discarded';
-        $this->redis->pExpire($this->key, 120000);
-        $ttl = $this->redis->pTtl($this->key);
 
         $this->assertTrue($this->handler->releaseLock(session_id()));
         $this->assertTrue(session_abort());
@@ -207,14 +218,20 @@ class ReleaseLockTest extends TestCase
         $this->assertSame('7', $this->redis->hGet($this->key, 'writes'));
         $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
         $this->assertFalse($this->redis->hGet($this->key, 'pid'));
-        $this->assertTtlPreserved($ttl);
+        $this->assertTtlRestored();
     }
 
     private function seedAndRead()
     {
         $this->redis->hMSet($this->key, array('data' => 'stored', 'writes' => 7, 'wait' => 2));
+        $this->redis->pExpire($this->key, self::TTL);
         $this->assertSame('stored', $this->handler->read($this->sessionId));
-        $this->redis->pExpire($this->key, 120000);
+        $this->assertGreaterThan(self::TTL, $this->redis->pTtl($this->key));
+    }
+
+    private function assertTtlRestored()
+    {
+        $this->assertTtlPreserved(self::TTL);
     }
 
     private function assertTtlPreserved($before)

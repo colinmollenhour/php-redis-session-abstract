@@ -234,6 +234,14 @@ class Handler implements \SessionHandlerInterface
     protected $_sessionWrites;
 
     /**
+     * TTL in milliseconds the session had before read() set its temporary expiration, and when it was measured
+     * (hrtime nanoseconds), so releaseLock() can restore it. NULL when the session had no TTL.
+     *
+     * @var array{int, int|float}|null
+     */
+    protected $_ttlBeforeRead;
+
+    /**
      * @var int
      */
     protected $_maxLifetime;
@@ -697,13 +705,21 @@ class Handler implements \SessionHandlerInterface
             // Set session data and expiration
             $this->_redis->pipeline();
         }
+        $replies = 0;
         if ( ! empty($setData)) {
             $this->_redis->hMSet($sessionId, $setData);
+            $replies++;
         }
+        // Remember the TTL so releaseLock() can restore it
+        $ttl = $this->_hasLock ? $this->_redis->pTtl($sessionId) : null;
         $this->_redis->expire($sessionId, 3600*6); // Expiration will be set to correct value when session is written
         if ($this->_usePipeline) {
-            $this->_redis->exec();
+            $result = $this->_redis->exec();
+            if ($this->_hasLock) {
+                $ttl = $result[$replies];
+            }
         }
+        $this->_ttlBeforeRead = $ttl > 0 ? array((int) $ttl, hrtime(true)) : null;
         // Reset flag in case of multiple session read/write operations
         $this->_sessionWritten = false;
         return $sessionData ? (string) $this->_decodeData($sessionData) : '';
@@ -757,8 +773,8 @@ class Handler implements \SessionHandlerInterface
     }
 
     /**
-     * Release an owned lock without writing data or changing the session lifetime.
-     * Further writes are skipped until the next read.
+     * Release an owned lock without writing data or changing the session lifetime: the TTL the session had
+     * before read() is restored, less the time elapsed since. Further writes are skipped until the next read.
      *
      * @param string $sessionId
      * @return boolean Whether this process released the lock
@@ -769,12 +785,23 @@ class Handler implements \SessionHandlerInterface
             return false;
         }
 
+        // 0 keeps read()'s temporary expiration, for a session that had no TTL (e.g. created by this read)
+        $ttl = 0;
+        if ($this->_ttlBeforeRead) {
+            list($ttlBeforeRead, $readAt) = $this->_ttlBeforeRead;
+            $ttl = max(1, $ttlBeforeRead - (int) ((hrtime(true) - $readAt) / 1000000));
+        }
+
         try {
             if ( ! $this->_useCluster) $this->_redis->select($this->_dbNum);
             $script = <<<'LUA'
 if redis.call('HGET', KEYS[1], 'pid') == ARGV[1] then
     redis.call('HSET', KEYS[1], 'lock', 0)
     redis.call('HDEL', KEYS[1], 'pid')
+    local ttl = tonumber(ARGV[2])
+    if ttl > 0 then
+        redis.call('PEXPIRE', KEYS[1], ttl)
+    end
     return 1
 end
 return 0
@@ -782,7 +809,7 @@ LUA;
             $released = (bool) $this->_redis->eval(
                 $script,
                 array(self::SESSION_PREFIX.$sessionId),
-                array($this->_getPid())
+                array($this->_getPid(), $ttl)
             );
             $this->_hasLock = false;
             $this->_sessionWritten = true;
