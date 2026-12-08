@@ -976,6 +976,16 @@ class Handler implements \SessionHandlerInterface
         if (PHP_OS != 'Linux' || $host != gethostname()) {
             return true;
         }
+        // open_basedir can hide /proc: file_exists() then reports every live lock holder as a zombie,
+        // the waiter takes the lock and the holder's session write is dropped.
+        if (function_exists('posix_kill')) {
+            $pid = (int)$pid;
+            // Signal 0 only checks the process; EPERM (1) means it exists under another user.
+            return $pid > 0 && (posix_kill($pid, 0) || posix_get_last_error() === 1);
+        }
+        if (!@is_dir('/proc')) {
+            return true;
+        }
         return @file_exists('/proc/'.$pid);
     }
 
