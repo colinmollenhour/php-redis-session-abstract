@@ -92,7 +92,8 @@ class ReleaseLockTest extends TestCase
 
     public function testReleaseDoesNotTouchASessionWithoutReadingIt()
     {
-        $this->redis->hMSet($this->key, array('pid' => gethostname().'|'.getmypid(), 'lock' => 1));
+        $owner = (new \ReflectionMethod($this->handler, '_getPid'))->invoke($this->handler);
+        $this->redis->hMSet($this->key, array('pid' => $owner, 'lock' => 1));
         $before = $this->redis->hGetAll($this->key);
 
         $this->assertFalse($this->handler->releaseLock($this->sessionId));
