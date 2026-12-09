@@ -242,6 +242,13 @@ class Handler implements \SessionHandlerInterface
     protected $_ttlBeforeRead;
 
     /**
+     * Random part of this handler's lock owner ID
+     *
+     * @var string|null
+     */
+    private $_ownerToken;
+
+    /**
      * @var int
      */
     protected $_maxLifetime;
@@ -1019,13 +1026,20 @@ LUA;
     }
 
     /**
-     * Get pid
+     * Get the lock owner ID of this handler: "host|pid|token".
+     *
+     * Host and process ID let a waiter on the same host detect a dead lock holder. They do not identify a
+     * lock owner, because one process serves concurrent requests when PHP runs in threads (FrankenPHP,
+     * Apache worker and event MPMs) or coroutines (Swoole), so the token tells its handlers apart.
      *
      * @return string
      */
     protected function _getPid()
     {
-        return gethostname().'|'.getmypid();
+        if ($this->_ownerToken === null) {
+            $this->_ownerToken = bin2hex(random_bytes(6));
+        }
+        return gethostname().'|'.getmypid().'|'.$this->_ownerToken;
     }
 
     /**
@@ -1036,7 +1050,7 @@ LUA;
      */
     protected function _pidExists($pid)
     {
-        list($host,$pid) = explode('|', $pid);
+        list($host,$pid) = explode('|', $pid);  // Any owner token after the process ID is not needed here
         if (PHP_OS != 'Linux' || $host != gethostname()) {
             return true;
         }

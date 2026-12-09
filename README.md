@@ -21,6 +21,8 @@
 - Only one process may get a write lock on a session.
 - A process may lose it's lock if another process breaks it, in which case the session will not be written.
 - The lock may be broken after `BREAK_AFTER` seconds and the process that gets the lock is indeterminate.
+- A lock belongs to the handler that took it, so requests served by threads or coroutines of one process
+  (FrankenPHP, Apache worker and event MPMs, Swoole) cannot write or release each other's sessions.
 - Only `MAX_CONCURRENCY` processes may be waiting for a lock for the same session or else a ConcurrentConnectionsExceededException will be thrown.
 
 ### Releasing a lock without writing ###
@@ -32,7 +34,7 @@ $handler->releaseLock(session_id());
 session_abort();
 ```
 
-`releaseLock($sessionId)` atomically checks that this process still owns the lock, resets `lock` to zero,
+`releaseLock($sessionId)` atomically checks that this handler still owns the lock, resets `lock` to zero,
 and removes `pid`. It leaves session data, the `writes` counter and other hash fields unchanged, and puts
 back the Redis TTL the session had before `read()` set its temporary six-hour expiration, less the time
 elapsed since. A session that had no TTL, such as one this request created, keeps the six-hour expiration.
