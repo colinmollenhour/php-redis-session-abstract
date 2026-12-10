@@ -98,4 +98,53 @@ class ZstdCompressionTest extends TestCase
         $this->assertSame($data, $gzip->read($this->sessionId));
         $gzip->close();
     }
+
+    public function testRecordWithoutAZstdFrameIsReadAsUncompressedData()
+    {
+        // Written before zstd was supported by a site that had configured it: prefix plus raw data
+        $this->redis->hMSet($this->key, array('data' => ':zs:'.$this->sessionData()));
+        $handler = $this->handler('gzip');
+
+        $this->assertSame($this->sessionData(), $handler->read($this->sessionId));
+        $handler->close();
+    }
+
+    public function testMissingExtensionWhenReadingYieldsAnEmptySession()
+    {
+        if (function_exists('zstd_uncompress')) {
+            $this->markTestSkipped('Needs the zstd extension to be absent.');
+        }
+        $this->redis->hMSet($this->key, array('data' => ":zs:\x28\xB5\x2F\xFDnot-really-a-frame"));
+        $errors = array();
+        $this->logger->method('log')->willReturnCallback(function ($message, $level) use (&$errors) {
+            if ($level === LoggerInterface::ERROR) {
+                $errors[] = $message;
+            }
+        });
+        $handler = $this->handler('gzip');
+
+        $this->assertSame('', $handler->read($this->sessionId));
+        $this->assertTrue($handler->write($this->sessionId, 'fresh'));
+        $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
+        $handler->close();
+        $this->assertCount(1, $errors);
+        $this->assertStringContainsString('zstd extension is not loaded', $errors[0]);
+    }
+
+    public function testMissingExtensionWhenConfiguredFallsBackToGzip()
+    {
+        if (function_exists('zstd_compress')) {
+            $this->markTestSkipped('Needs the zstd extension to be absent.');
+        }
+        $data = $this->sessionData();
+        $handler = $this->handler('zstd');
+        $handler->read($this->sessionId);
+
+        $this->assertTrue($handler->write($this->sessionId, $data));
+
+        $stored = $this->redis->hGet($this->key, 'data');
+        $this->assertSame(':gz:', substr($stored, 0, 4));
+        $this->assertSame($data, gzuncompress(substr($stored, 4)));
+        $handler->close();
+    }
 }

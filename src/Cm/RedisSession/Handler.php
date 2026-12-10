@@ -323,6 +323,15 @@ class Handler implements \SessionHandlerInterface
         $this->_minLifetime =           $this->config->getMinLifetime() ?: self::DEFAULT_MIN_LIFETIME;
         $this->_useLocking =            ! $this->config->getDisableLocking();
 
+        // An optional codec that is not installed must not take the site down: fall back to the default
+        if ($this->_compressionLibrary === 'zstd' && ! function_exists('zstd_compress')) {
+            $this->_log(
+                sprintf("Compression library zstd is not available, using %s instead", self::DEFAULT_COMPRESSION_LIBRARY),
+                LoggerInterface::WARNING
+            );
+            $this->_compressionLibrary = self::DEFAULT_COMPRESSION_LIBRARY;
+        }
+
         // Use sleep time multiplier so fail after time is in seconds
         $this->_failAfter = (int) round((1000000 / self::SLEEP_TIME) * $this->_failAfter);
 
@@ -995,10 +1004,33 @@ LUA;
             case ':sn:': $data = snappy_uncompress(substr($data,4)); break;
             case ':lz:': $data = lzf_decompress(substr($data,4)); break;
             case ':l4:': $data = lz4_uncompress(substr($data,4)); break;
-            case ':zs:': $data = zstd_uncompress(substr($data,4)); break;
+            case ':zs:': $data = $this->_decodeZstd($data); break;
             case ':gz:': $data = gzuncompress(substr($data,4)); break;
         }
         return $data;
+    }
+
+    /**
+     * Decode a ':zs:' record. Before zstd was supported a site that configured it stored the prefix in front of
+     * uncompressed data, so only a payload that starts with a zstd frame is decompressed.
+     *
+     * @param string $data Stored data including the 4 byte prefix
+     * @return string
+     */
+    protected function _decodeZstd($data)
+    {
+        $payload = substr($data, 4);
+        if (strncmp($payload, "\x28\xB5\x2F\xFD", 4) !== 0) {
+            return $payload;
+        }
+        if ( ! function_exists('zstd_uncompress')) {
+            $this->_log(
+                'Session data is compressed with zstd but the zstd extension is not loaded; starting an empty session',
+                LoggerInterface::ERROR
+            );
+            return '';
+        }
+        return zstd_uncompress($payload);
     }
 
     /**
