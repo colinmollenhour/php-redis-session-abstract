@@ -220,6 +220,13 @@ class Handler implements \SessionHandlerInterface
     protected $_hasLock;
 
     /**
+     * The (unprefixed) ID of the session last passed to read(), so close() can release its lock
+     *
+     * @var string|null
+     */
+    protected $_readSessionId;
+
+    /**
      * Avoid infinite loops
      *
      * @var boolean
@@ -520,6 +527,7 @@ class Handler implements \SessionHandlerInterface
     public function read($sessionId)
     {
         // Get lock on session. Increment the "lock" field and if the new value is 1, we have the lock.
+        $this->_readSessionId = $sessionId;
         $sessionId = self::SESSION_PREFIX.$sessionId;
         $tries = $waiting = $lock = 0;
         $lockPid = $oldLockPid = null; // Restart waiting for lock when current lock holder changes
@@ -849,13 +857,17 @@ LUA;
     }
 
     /**
-     * Overridden to prevent calling getLifeTime at shutdown
+     * Release the lock if the session was read but never written (e.g. read_and_close, session_abort()),
+     * then close the connection. Overridden to prevent calling getLifeTime at shutdown.
      *
      * @return bool
      */
     #[\ReturnTypeWillChange]
     public function close()
     {
+        if ($this->_redis && $this->_hasLock && ! $this->_sessionWritten && $this->_readSessionId !== null) {
+            $this->releaseLock($this->_readSessionId);
+        }
         $this->_log("Closing connection");
         if ($this->_redis) $this->_redis->close();
         return true;

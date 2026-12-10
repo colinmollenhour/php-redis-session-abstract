@@ -27,7 +27,13 @@
 
 ### Releasing a lock without writing ###
 
-To discard changes to an active session, release its lock before calling `session_abort()`:
+A session that is read but not written, such as one opened with `read_and_close` or discarded with
+`session_abort()`, has its lock released automatically when the handler is closed. The session data, the
+`writes` counter and the TTL it had before `read()` are left unchanged, so the next request does not have to
+wait for the lock to be broken. A session that was written (including by `session_write_close()`) is
+released by the write as usual.
+
+To release the lock earlier, call `releaseLock()` yourself:
 
 ```php
 $handler->releaseLock(session_id());
@@ -42,10 +48,9 @@ It returns `true` when the lock was released, or `false` if the handler has no a
 changed, or Redis reports an error (which is logged). It does not create missing sessions. After checking
 ownership, the handler skips further writes until the next `read()`.
 
-Use this sequence in place of `session_write_close()` when a request must not change the session, for
-example when it fails validation. `session_abort()` alone closes the handler without releasing its Redis
-lock. Without locking (read-only or `disable_locking`), there is no lock to release, and the session keeps
-the six-hour expiration from `read()`.
+Use it in place of `session_write_close()` when a request must not change the session, for example when it
+fails validation. Without locking (read-only or `disable_locking`), there is no lock to release, and the
+session keeps the six-hour expiration from `read()`.
 
 ### Compression ##
 
