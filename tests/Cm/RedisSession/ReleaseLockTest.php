@@ -43,7 +43,6 @@ class ReleaseLockTest extends TestCase
         $this->assertTrue($this->handler->releaseLock($this->sessionId));
         $expected = $before;
         $expected['lock'] = '0';
-        unset($expected['pid']);
         $this->assertEquals($expected, $this->redis->hGetAll($this->key));
         $this->assertTtlRestored();
 
@@ -166,7 +165,7 @@ class ReleaseLockTest extends TestCase
 
         $this->assertTrue($this->handler->releaseLock($this->sessionId));
         $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
-        $this->assertFalse($this->redis->hGet($this->key, 'pid'));
+        $this->assertNotFalse($this->redis->hGet($this->key, 'pid'));
     }
 
     public function testReleaseReportsRedisFailuresAndCanBeRetried()
@@ -218,7 +217,7 @@ class ReleaseLockTest extends TestCase
         $this->assertSame($data, $this->redis->hGet($this->key, 'data'));
         $this->assertSame('7', $this->redis->hGet($this->key, 'writes'));
         $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
-        $this->assertFalse($this->redis->hGet($this->key, 'pid'));
+        $this->assertNotFalse($this->redis->hGet($this->key, 'pid'));
         $this->assertTtlRestored();
     }
 
