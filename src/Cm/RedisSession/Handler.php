@@ -527,7 +527,10 @@ class Handler implements \SessionHandlerInterface
     public function read($sessionId)
     {
         // Get lock on session. Increment the "lock" field and if the new value is 1, we have the lock.
+        // close() may only act on the lock this read takes, not on one left over from an earlier request
         $this->_readSessionId = $sessionId;
+        $this->_hasLock = false;
+        $this->_ttlBeforeRead = null;
         $sessionId = self::SESSION_PREFIX.$sessionId;
         $tries = $waiting = $lock = 0;
         $lockPid = $oldLockPid = null; // Restart waiting for lock when current lock holder changes
@@ -812,7 +815,6 @@ class Handler implements \SessionHandlerInterface
             $script = <<<'LUA'
 if redis.call('HGET', KEYS[1], 'pid') == ARGV[1] then
     redis.call('HSET', KEYS[1], 'lock', 0)
-    redis.call('HDEL', KEYS[1], 'pid')
     local ttl = tonumber(ARGV[2])
     if ttl > 0 then
         redis.call('PEXPIRE', KEYS[1], ttl)
@@ -845,6 +847,9 @@ LUA;
     public function destroy($sessionId)
     {
         $this->_log(sprintf("Destroying ID %s", $sessionId));
+        if ($sessionId === $this->_readSessionId) {
+            $this->_hasLock = false; // Nothing left to release at close()
+        }
         if ($this->_usePipeline) {
             $this->_redis->pipeline();
         }

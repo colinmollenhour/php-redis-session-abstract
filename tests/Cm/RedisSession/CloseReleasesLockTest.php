@@ -47,7 +47,7 @@ class CloseReleasesLockTest extends TestCase
         $this->assertTrue($this->handler->close());
 
         $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
-        $this->assertFalse($this->redis->hGet($this->key, 'pid'));
+        $this->assertNotFalse($this->redis->hGet($this->key, 'pid'));
         $this->assertSame('stored', $this->redis->hGet($this->key, 'data'));
         $this->assertSame('7', $this->redis->hGet($this->key, 'writes'));
         $ttl = $this->redis->pTtl($this->key);
@@ -130,6 +130,67 @@ class CloseReleasesLockTest extends TestCase
         $this->handler->read($this->sessionId);
         $this->assertTrue($this->handler->close());
         $this->assertTrue($this->handler->close());
+        $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
+    }
+
+    public function testBrokenOwnerCannotWriteAfterItsSuccessorReadAndCloses()
+    {
+        $this->assertSame('stored', $this->handler->read($this->sessionId));
+        // The lock is broken: another handler takes it, reads without writing and closes
+        $this->redis->hSet($this->key, 'lock', 0);
+        $successor = new Handler($this->config, $this->logger);
+        $this->assertSame('stored', $successor->read($this->sessionId));
+        $successor->close();
+        $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
+
+        $this->assertTrue($this->handler->write($this->sessionId, 'stale'));
+
+        $this->assertSame('stored', $this->redis->hGet($this->key, 'data'));
+        $this->assertSame('7', $this->redis->hGet($this->key, 'writes'));
+    }
+
+    public function testReusedHandlerDoesNotReleaseALockItDidNotTakeInTheCurrentRead()
+    {
+        $this->handler->read($this->sessionId);
+        $this->assertTrue($this->handler->write($this->sessionId, 'first request'));
+        $this->handler->close();
+
+        $otherId = 'close-release-other-'.bin2hex(random_bytes(8));
+        $otherKey = Handler::SESSION_PREFIX.$otherId;
+        $this->redis->hMSet($otherKey, array('data' => 'other', 'pid' => 'another-host|123', 'lock' => 1));
+        try {
+            $this->handler->setReadOnly(true);
+            $this->handler->read($otherId);
+            $before = $this->redis->hGetAll($otherKey);
+
+            $this->assertTrue($this->handler->close());
+
+            $this->assertEquals($before, $this->redis->hGetAll($otherKey));
+            $this->assertSame('another-host|123', $this->redis->hGet($otherKey, 'pid'));
+        } finally {
+            $this->redis->unlink($otherKey);
+        }
+    }
+
+    public function testDestroyedSessionHasNoLockLeftToRelease()
+    {
+        $this->handler->read($this->sessionId);
+        $this->assertTrue($this->handler->destroy($this->sessionId));
+
+        $property = new \ReflectionProperty(Handler::class, '_hasLock');
+        $property->setAccessible(true);
+        $this->assertFalse($property->getValue($this->handler));
+        $this->assertTrue($this->handler->close());
+        $this->assertSame(0, $this->redis->exists($this->key));
+    }
+
+    public function testDestroyingAnotherSessionKeepsTheLockOfTheOneRead()
+    {
+        $this->handler->read($this->sessionId);
+        $this->assertTrue($this->handler->destroy('some-other-session'));
+
+        $this->assertTrue($this->handler->close());
+
         $this->assertSame('0', $this->redis->hGet($this->key, 'lock'));
     }
 }

@@ -41,7 +41,8 @@ session_abort();
 ```
 
 `releaseLock($sessionId)` atomically checks that this handler still owns the lock, resets `lock` to zero,
-and removes `pid`. It leaves session data, the `writes` counter and other hash fields unchanged, and puts
+and leaves `pid` set to this handler, as a normal write does, so a request whose lock was broken earlier
+cannot write over it afterwards. It leaves session data, the `writes` counter and other hash fields unchanged, and puts
 back the Redis TTL the session had before `read()` set its temporary six-hour expiration, less the time
 elapsed since. A session that had no TTL, such as one this request created, keeps the six-hour expiration.
 It returns `true` when the lock was released, or `false` if the handler has no active lock, ownership has
