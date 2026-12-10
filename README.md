@@ -4,10 +4,11 @@
 
 #### Features: ####
 - When a session's data size exceeds the compression threshold the session data will be compressed.
-- Compression libraries supported are 'gzip', 'lzf', 'lz4', and 'snappy'.
+- Compression libraries supported are 'gzip', 'lzf', 'lz4', 'snappy', and 'zstd'.
   - Gzip is the slowest but offers the best compression ratios.
   - Lzf can be installed easily via PECL.
   - Lz4 is supported by HHVM.
+  - Zstd requires the `zstd` PECL extension and generally compresses better than lzf and snappy at similar speeds.
 - Compression can be enabled, disabled, or reconfigured on the fly with no loss of session data.
 - Expiration is handled by Redis; no garbage collection needed.
 - Logs when sessions are not written due to not having or losing their lock.
@@ -54,7 +55,7 @@ dedicating a ton of RAM to Redis and reducing network utilization.
 The default `compression threshold` is 2048 bytes so any session data equal to or larger than this size
 will be compressed with the chosen `compression_lib` which is `gzip` by default.  Compression can be disabled by setting the `compression_lib` to `none`. However, both `lzf` and
 `snappy` offer much faster compression with comparable compression ratios so I definitely recommend using
-one of these if you have root. lzf is easy to install via pecl:
+one of these (or `zstd`, which compresses better still) if you have root. lzf is easy to install via pecl:
 
     sudo pecl install lzf
 
