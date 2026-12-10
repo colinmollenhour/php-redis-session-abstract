@@ -561,12 +561,15 @@ class Handler implements \SessionHandlerInterface
             }
 
             // If we got the lock, update with our pid and reset lock and expiration
-            if (   $lock == 1                          // We actually do have the lock
-                || (
-                    $tries >= $breakAfter   // We are done waiting and want to start trying to break it
-                    && $oldLockPid == $lockPid        // Nobody else got the lock while we were waiting
-                )
+            $gotLock = $lock == 1; // We actually do have the lock
+            if ( ! $gotLock
+                && $tries >= $breakAfter    // We are done waiting and want to start trying to break it
+                && $oldLockPid == $lockPid  // Nobody else got the lock while we were waiting
             ) {
+                // Take the lock over only if it is still held by the process we waited for
+                $gotLock = $this->_breakLock($sessionId, $lockPid);
+            }
+            if ($gotLock) {
                 $this->_hasLock = true;
                 break;
             }
@@ -797,6 +800,39 @@ class Handler implements \SessionHandlerInterface
             return false;
         }
         return true;
+    }
+
+    /**
+     * Take over a lock whose holder we waited for, atomically. The lock is only taken if its holder is still the
+     * observed one and the lock is still held, so a holder that finished in the meantime, or a request that
+     * acquired the lock after it, is never displaced.
+     *
+     * @param string $sessionId Prefixed session ID
+     * @param string|false|null $observedPid The pid recorded as the lock holder when we decided to break it
+     * @return boolean Whether this handler now owns the lock
+     */
+    protected function _breakLock($sessionId, $observedPid)
+    {
+        $script = <<<'LUA'
+if (redis.call('HGET', KEYS[1], 'pid') or '') == ARGV[1]
+    and tonumber(redis.call('HGET', KEYS[1], 'lock') or '0') > 1 then
+    redis.call('HSET', KEYS[1], 'pid', ARGV[2])
+    redis.call('HSET', KEYS[1], 'lock', 1)
+    return 1
+end
+return 0
+LUA;
+        try {
+            return (bool) $this->_redis->eval(
+                $script,
+                array($sessionId),
+                array((string) $observedPid, $this->_getPid())
+            );
+        } catch (\Exception $e) {
+            // Without scripting fall back to taking the lock over unconditionally, as before
+            $this->_log("Unable to break lock atomically: $e", LoggerInterface::WARNING);
+            return true;
+        }
     }
 
     /**

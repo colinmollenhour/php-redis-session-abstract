@@ -22,6 +22,8 @@
 - Only one process may get a write lock on a session.
 - A process may lose it's lock if another process breaks it, in which case the session will not be written.
 - The lock may be broken after `BREAK_AFTER` seconds and the process that gets the lock is indeterminate.
+  The takeover is atomic: it only succeeds if the lock is still held by the process that was waited for, so a request
+  that took the lock in the meantime is never displaced.
 - A lock belongs to the handler that took it, so requests served by threads or coroutines of one process
   (FrankenPHP, Apache worker and event MPMs, Swoole) cannot write or release each other's sessions.
 - Only `MAX_CONCURRENCY` processes may be waiting for a lock for the same session or else a ConcurrentConnectionsExceededException will be thrown.
