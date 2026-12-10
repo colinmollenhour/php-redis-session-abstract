@@ -542,7 +542,8 @@ class Handler implements \SessionHandlerInterface
         $this->_ttlBeforeRead = null;
         $sessionId = self::SESSION_PREFIX.$sessionId;
         $tries = $waiting = $lock = 0;
-        $lockPid = $oldLockPid = null; // Restart waiting for lock when current lock holder changes
+        $lockPid = $oldLockPid = null;
+        $holderSince = 0; // The try at which we started waiting for the current lock holder
         $detectZombies = false;
         $breakAfter = $this->_getBreakAfter();
         $timeStart = microtime(true);
@@ -560,13 +561,22 @@ class Handler implements \SessionHandlerInterface
                 $lockPid = $this->_redis->hGet($sessionId, 'pid');
             }
 
+            // Restart waiting for the lock when the current holder changes, or when the lock was released or taken
+            // since our last try (the counter only grows between our own increments unless it was reset)
+            if ($tries > 0 && ($lock <= $oldLock || ($oldLockPid !== null && $lockPid != $oldLockPid))) {
+                $holderSince = $tries;
+            }
+
             // If we got the lock, update with our pid and reset lock and expiration
-            if (   $lock == 1                          // We actually do have the lock
-                || (
-                    $tries >= $breakAfter   // We are done waiting and want to start trying to break it
-                    && $oldLockPid == $lockPid        // Nobody else got the lock while we were waiting
-                )
+            $gotLock = $lock == 1; // We actually do have the lock
+            if ( ! $gotLock
+                && $tries - $holderSince >= $breakAfter // We are done waiting and want to start trying to break it
+                && $oldLockPid == $lockPid              // Nobody else got the lock while we were waiting
             ) {
+                // Take the lock over only if it is still held by the process we waited for
+                $gotLock = $this->_breakLock($sessionId, $lockPid);
+            }
+            if ($gotLock) {
                 $this->_hasLock = true;
                 break;
             }
@@ -702,10 +712,8 @@ class Handler implements \SessionHandlerInterface
 
         // This process has the lock, save the pid
         if ($this->_hasLock) {
-            $setData = array(
-                'pid' => $this->_getPid(),
-                'lock' => 1,
-            );
+            // A lock that was taken over has already been published atomically by _breakLock()
+            $setData = $lock == 1 ? array('pid' => $this->_getPid(), 'lock' => 1) : array();
 
             // Save request data in session so if a lock is broken we can know which page it was for debugging
             if (empty($_SERVER['REQUEST_METHOD'])) {
@@ -797,6 +805,46 @@ class Handler implements \SessionHandlerInterface
             return false;
         }
         return true;
+    }
+
+    /**
+     * Take over a lock whose holder we waited for, atomically. When Redis scripting is available the lock is only
+     * taken if its recorded holder is still the observed one and the lock is still held, so a holder that finished
+     * in the meantime, or a request that has since taken the lock and published itself as holder, is not displaced.
+     * Without scripting (an unknown or forbidden EVAL) the lock is taken over unconditionally, as before. Any other
+     * error leaves the outcome unknown, so the lock is not taken and the caller keeps waiting.
+     *
+     * @param string $sessionId Prefixed session ID
+     * @param string|false|null $observedPid The pid recorded as the lock holder when we decided to break it
+     * @return boolean Whether this handler now owns the lock
+     */
+    protected function _breakLock($sessionId, $observedPid)
+    {
+        $script = <<<'LUA'
+if (redis.call('HGET', KEYS[1], 'pid') or '') == ARGV[1]
+    and tonumber(redis.call('HGET', KEYS[1], 'lock') or '0') > 1 then
+    redis.call('HSET', KEYS[1], 'pid', ARGV[2])
+    redis.call('HSET', KEYS[1], 'lock', 1)
+    return 1
+end
+return 0
+LUA;
+        try {
+            return (bool) $this->_redis->eval(
+                $script,
+                array($sessionId),
+                array((string) $observedPid, $this->_getPid())
+            );
+        } catch (\Exception $e) {
+            $this->_log("Unable to break lock atomically: $e", LoggerInterface::WARNING);
+            // Only a server that refuses scripting justifies the unconditional takeover; a timeout or a lost reply
+            // does not say whether the script ran
+            if ($e->getCode() === 0 && preg_match('/^(ERR unknown command|NOPERM)/', $e->getMessage())) {
+                $this->_redis->hMSet($sessionId, array('pid' => $this->_getPid(), 'lock' => 1));
+                return true;
+            }
+            return false;
+        }
     }
 
     /**
