@@ -60,14 +60,20 @@ use Cm\RedisSession\Handler\UsernameConfigInterface;
 class Handler implements \SessionHandlerInterface
 {
     /**
-     * Sleep 0.5 seconds between lock attempts (1,000,000 == 1 second)
+     * Heartbeat interval in microseconds (1,000,000 == 1 second)
      */
-    const SLEEP_TIME         = 500000;
+    const SLEEP_TIME            = 500000;
 
     /**
-     * Try to detect zombies every this many tries
+     * Minimum and maximum lock retry sleeps in microseconds
      */
-    const DETECT_ZOMBIES     = 20;
+    const SLEEP_TIME_MIN        = 10000;
+    const SLEEP_TIME_MAX        = 100000;
+
+    /**
+     * Try to detect zombies every this many heartbeats
+     */
+    const DETECT_ZOMBIES        = 20;
 
     /**
      * Session prefix
@@ -200,12 +206,12 @@ class Handler implements \SessionHandlerInterface
     protected $_maxConcurrency;
 
     /**
-     * @var int
+     * @var float Seconds
      */
     protected $_breakAfter;
 
     /**
-     * @var int
+     * @var float Seconds
      */
     protected $_failAfter;
 
@@ -325,7 +331,7 @@ class Handler implements \SessionHandlerInterface
         $this->_compressionThreshold =  $this->config->getCompressionThreshold() ?: self::DEFAULT_COMPRESSION_THRESHOLD;
         $this->_compressionLibrary =    $this->config->getCompressionLibrary() ?: self::DEFAULT_COMPRESSION_LIBRARY;
         $this->_maxConcurrency =        $this->config->getMaxConcurrency() ?: self::DEFAULT_MAX_CONCURRENCY;
-        $this->_failAfter =             $this->config->getFailAfter() ?: self::DEFAULT_FAIL_AFTER;
+        $this->_failAfter =             (float)($this->config->getFailAfter() ?: self::DEFAULT_FAIL_AFTER);
         $this->_maxLifetime =           $this->config->getMaxLifetime() ?: self::DEFAULT_MAX_LIFETIME;
         $this->_minLifetime =           $this->config->getMinLifetime() ?: self::DEFAULT_MIN_LIFETIME;
         $this->_useLocking =            ! $this->config->getDisableLocking();
@@ -338,9 +344,6 @@ class Handler implements \SessionHandlerInterface
             );
             $this->_compressionLibrary = self::DEFAULT_COMPRESSION_LIBRARY;
         }
-
-        // Use sleep time multiplier so fail after time is in seconds
-        $this->_failAfter = (int) round((1000000 / self::SLEEP_TIME) * $this->_failAfter);
 
         // Sentinel config
         $sentinelServers =         $this->config->getSentinelServers();
@@ -526,6 +529,17 @@ class Handler implements \SessionHandlerInterface
     }
 
     /**
+     * Get elapsed-time clock in seconds.
+     *
+     * @return float
+     */
+    protected function _monotonicTime()
+    {
+        $time = hrtime(true);
+        return $time === false ? microtime(true) : (float) ($time / 1000000000);
+    }
+
+    /**
      * Fetch session data
      *
      * @param string $sessionId
@@ -543,34 +557,73 @@ class Handler implements \SessionHandlerInterface
         $sessionId = self::SESSION_PREFIX.$sessionId;
         $tries = $waiting = $lock = 0;
         $lockPid = $oldLockPid = null;
-        $holderSince = 0; // The try at which we started waiting for the current lock holder
-        $detectZombies = false;
         $breakAfter = $this->_getBreakAfter();
-        $timeStart = microtime(true);
         $this->_log(sprintf("Attempting to take lock on ID %s", $sessionId));
-
         if (!$this->_useCluster) $this->_redis->select($this->_dbNum);
+
+        $timeStart = $this->_monotonicTime();
+        $holderSince = $timeStart; // When we started waiting for the current lock holder
+        $heartbeats = $heartbeatLock = 0;
+        $heartbeatWindowValid = false;
+        $nextHeartbeat = $timeStart;
+        $retrySleep = self::SLEEP_TIME_MIN;
+        $probeTime = 0.0;
         while ($this->_useLocking && !$this->_readOnly)
         {
+            $released = false;
+            // Poll for a release without changing the counter used by zombie detection.
+            while (($now = $this->_monotonicTime()) < $nextHeartbeat) {
+                $remaining = $nextHeartbeat - $now;
+                $probeBudget = $probeTime + self::SLEEP_TIME_MIN / 1000000;
+                $sleepTime = (int) ceil($remaining * 1000000);
+                if ($remaining > $probeBudget) $sleepTime = min($retrySleep, $sleepTime);
+                usleep($sleepTime);
+                $now = $this->_monotonicTime();
+                // Leave room for the last measured probe round trip plus a scheduling margin.
+                if ($nextHeartbeat - $now <= $probeBudget) continue;
+                $retrySleep = min($retrySleep * 2, self::SLEEP_TIME_MAX);
+                $available = !$this->_redis->hGet($sessionId, 'lock');
+                $probeTime = $this->_monotonicTime() - $now;
+                if ($available) {
+                    $released = true;
+                    $heartbeatWindowValid = false; // A reset invalidates the counter-growth window.
+                    break;
+                }
+            }
+            $isHeartbeat = $this->_monotonicTime() >= $nextHeartbeat;
+
             // Increment lock value for this session and retrieve the new value
             $oldLock = $lock;
             $lock = $this->_redis->hIncrBy($sessionId, 'lock', 1);
 
-            // Get the pid of the process that has the lock
-            if ($lock != 1 && $tries + 1 >= $breakAfter) {
+            $now = $this->_monotonicTime();
+            if ($isHeartbeat) {
+                $oldHeartbeatLock = $heartbeatLock;
+                $checkZombies = $heartbeatWindowValid && $heartbeats % self::DETECT_ZOMBIES == 1;
+                $heartbeatLock = $lock;
+                $heartbeatWindowValid = true;
+            }
+
+            // Observe the holder two guarded heartbeats before the break deadline, then on each heartbeat.
+            if ($isHeartbeat && $lock != 1
+                && $now - $timeStart >= $breakAfter - 2 * (self::SLEEP_TIME + 10000) / 1000000
+            ) {
                 $lockPid = $this->_redis->hGet($sessionId, 'pid');
             }
 
+            $now = $this->_monotonicTime(); // Blocking observations must not backdate the holder's wait.
+
             // Restart waiting for the lock when the current holder changes, or when the lock was released or taken
             // since our last try (the counter only grows between our own increments unless it was reset)
-            if ($tries > 0 && ($lock <= $oldLock || ($oldLockPid !== null && $lockPid != $oldLockPid))) {
-                $holderSince = $tries;
+            if ($tries > 0 && ($released || $lock <= $oldLock || ($oldLockPid !== null && $lockPid != $oldLockPid))) {
+                $holderSince = $now;
             }
 
             // If we got the lock, update with our pid and reset lock and expiration
             $gotLock = $lock == 1; // We actually do have the lock
-            if ( ! $gotLock
-                && $tries - $holderSince >= $breakAfter // We are done waiting and want to start trying to break it
+            if ( ! $gotLock && $isHeartbeat
+                && $now - $holderSince >= $breakAfter // We are done waiting and want to start trying to break it
+                && $oldLockPid !== null                // Require a previous heartbeat's observation
                 && $oldLockPid == $lockPid              // Nobody else got the lock while we were waiting
             ) {
                 // Take the lock over only if it is still held by the process we waited for
@@ -581,8 +634,13 @@ class Handler implements \SessionHandlerInterface
                 break;
             }
 
+            $tries++; // Failed full attempts only; read-only polls are not attempts.
+            if (!$isHeartbeat) {
+                continue;
+            }
+
             // Otherwise, add to "wait" counter and continue
-            else if ( ! $waiting) {
+            if ( ! $waiting) {
                 $i = 0;
                 do {
                     $waiting = $this->_redis->hIncrBy($sessionId, 'wait', 1);
@@ -592,23 +650,23 @@ class Handler implements \SessionHandlerInterface
             // Handle overloaded sessions
             else {
                 // Detect broken sessions (e.g. caused by fatal errors)
-                if ($detectZombies) {
-                    $detectZombies = false;
+                if ($checkZombies) {
                     // Lock shouldn't be less than old lock (another process broke the lock)
-                    if ($lock > $oldLock
-                        // Lock should be old+waiting, otherwise there must be a dead process
-                        && $lock + 1 < $oldLock + $waiting
+                    if ($lock > $oldHeartbeatLock
+                        // Only consecutive heartbeats without an observed release define this window.
+                        && $lock + 1 < $oldHeartbeatLock + $waiting
                     ) {
                         // Reset session to fresh state
                         $this->_log(
                             sprintf(
                                 "Detected zombie waiter after %.5f seconds for ID %s (%d waiting)",
-                                (microtime(true) - $timeStart),
+                                ($this->_monotonicTime() - $timeStart),
                                 $sessionId, $waiting
                             ),
                             LoggerInterface::INFO
                         );
                         $waiting = $this->_redis->hIncrBy($sessionId, 'wait', -1);
+                        $heartbeatWindowValid = false; // Do not repeat this check on the immediate retry.
                         continue;
                     }
                 }
@@ -638,20 +696,18 @@ class Handler implements \SessionHandlerInterface
                 }
             }
 
-            $tries++;
+            $heartbeats++;
             $oldLockPid = $lockPid;
             $sleepTime = self::SLEEP_TIME;
-
-            // Detect dead lock waiters
-            if ($tries % self::DETECT_ZOMBIES == 1) {
-                $detectZombies = true;
-                $sleepTime += 10000; // sleep + 0.01 seconds
+            if ($heartbeats % self::DETECT_ZOMBIES == 1) {
+                $sleepTime += 10000; // sleep + 0.01 seconds before the zombie-waiter check
             }
-            // Detect dead lock holder every 10 seconds (only works on same node as lock holder)
-            if ($tries % self::DETECT_ZOMBIES == 0) {
+
+            // Detect dead lock holder every 20 heartbeats (only works on same node as lock holder)
+            if ($heartbeats % self::DETECT_ZOMBIES == 0) {
                 $this->_log(
                     sprintf(
-                        "Checking for zombies after %.5f seconds of waiting...", (microtime(true) - $timeStart)
+                        "Checking for zombies after %.5f seconds of waiting...", ($this->_monotonicTime() - $timeStart)
                     )
                 );
 
@@ -670,13 +726,13 @@ class Handler implements \SessionHandlerInterface
                 }
             }
             // Timeout
-            if ($tries >= $breakAfter + $this->_failAfter) {
+            if ($this->_monotonicTime() - $timeStart >= $breakAfter + $this->_failAfter) {
                 $this->_hasLock = false;
                 $this->_log(
                     sprintf(
                         'Giving up on read lock for ID %s after %.5f seconds (%d attempts)',
                         $sessionId,
-                        (microtime(true) - $timeStart),
+                        ($this->_monotonicTime() - $timeStart),
                         $tries
                     ),
                     LoggerInterface::NOTICE
@@ -691,10 +747,12 @@ class Handler implements \SessionHandlerInterface
                         $sessionId,
                         $tries,
                         $lockPid,
-                        (microtime(true) - $timeStart)
+                        ($this->_monotonicTime() - $timeStart)
                     )
                 );
-                usleep($sleepTime);
+                // Waiters running an older release of this library need the full 500/510ms window after maintenance and logging.
+                $retrySleep = self::SLEEP_TIME_MIN;
+                $nextHeartbeat = $this->_monotonicTime() + $sleepTime / 1000000;
             }
         }
         $this->failedLockAttempts = $tries;
@@ -727,7 +785,7 @@ class Handler implements \SessionHandlerInterface
                         "Successfully broke lock for ID %s after %.5f seconds (%d attempts). Lock: %d\nLast request of "
                             . "broken lock: %s",
                         $sessionId,
-                        (microtime(true) - $timeStart),
+                        ($this->_monotonicTime() - $timeStart),
                         $tries,
                         $lock,
                         $this->_redis->hGet($sessionId, 'req')
@@ -1167,9 +1225,9 @@ LUA;
     }
 
     /**
-     * Get break time, calculated later than other config settings due to requiring session name to be set
+     * Get break time in seconds, calculated later than other config settings due to requiring session name to be set
      *
-     * @return int
+     * @return float
      */
     protected function _getBreakAfter()
     {
@@ -1177,8 +1235,6 @@ LUA;
         if (!$this->_breakAfter) {
             // Fetch relevant setting from config using session name
             $this->_breakAfter = (float)($this->config->getBreakAfter() ?: self::DEFAULT_BREAK_AFTER);
-            // Use sleep time multiplier so break time is in seconds
-            $this->_breakAfter = (int)round((1000000 / self::SLEEP_TIME) * $this->_breakAfter);
         }
 
         return $this->_breakAfter;
