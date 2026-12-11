@@ -20,8 +20,9 @@ class BreakLockTest extends TestCase
     {
         $this->config = $this->createMock(ConfigInterface::class);
         $this->config->method('getDatabase')->willReturn(15);
-        $this->config->method('getBreakAfter')->willReturn(1.0); // 2 tries
-        $this->config->method('getFailAfter')->willReturn(1.5);  // 3 more tries
+        $this->config->method('getBreakAfter')->willReturn(1.0);
+        // Allow one takeover attempt, but time out before a successor's own break deadline.
+        $this->config->method('getFailAfter')->willReturn(0.5);
         $this->logger = $this->createMock(LoggerInterface::class);
         $this->redis = new \Credis_Client();
         $this->redis->select(15);
