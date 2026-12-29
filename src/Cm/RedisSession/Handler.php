@@ -1030,15 +1030,16 @@ LUA;
             $this->_log(sprintf("Compressing %s bytes with %s", $originalDataSize,$this->_compressionLibrary));
             $timeStart = microtime(true);
             $prefix = ':'.substr($this->_compressionLibrary,0,2).':';
+            $compressedData = false;
             switch($this->_compressionLibrary) {
-                case 'snappy': $data = snappy_compress($data); break;
-                case 'lzf':    $data = lzf_compress($data); break;
-                case 'lz4':    $data = lz4_compress($data); $prefix = ':l4:'; break;
-                case 'zstd':   $data = zstd_compress($data); break;
-                case 'gzip':   $data = gzcompress($data, 1); break;
+                case 'snappy': $compressedData = snappy_compress($data); break;
+                case 'lzf':    $compressedData = lzf_compress($data); break;
+                case 'lz4':    $compressedData = lz4_compress($data); $prefix = ':l4:'; break;
+                case 'zstd':   $compressedData = zstd_compress($data); break;
+                case 'gzip':   $compressedData = gzcompress($data, 1); break;
             }
-            if ($data) {
-                $data = $prefix.$data;
+            if ($compressedData) {
+                $data = $prefix.$compressedData;
                 $this->_log(
                     sprintf(
                         "Data compressed by %.1f percent in %.5f seconds",
