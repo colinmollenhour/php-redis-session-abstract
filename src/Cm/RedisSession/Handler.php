@@ -172,12 +172,12 @@ class Handler implements \SessionHandlerInterface
     /**
      * @var bool
      */
-    protected readonly bool $_usePipeline;
+    protected $_usePipeline;
 
     /**
      * @var bool
      */
-    protected readonly bool $_useCluster;
+    protected $_useCluster;
 
     /**
      * @var int
