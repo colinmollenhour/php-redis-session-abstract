@@ -616,11 +616,11 @@ class Handler implements \SessionHandlerInterface
                 // Limit concurrent lock waiters to prevent server resource hogging
                 if ($waiting >= $this->_maxConcurrency) {
                     // Overloaded sessions get 503 errors
+                    $this->_sessionWritten = true; // Prevent session from getting written
                     try {
                         $this->_redis->hIncrBy($sessionId, 'wait', -1);
-                        $this->_sessionWritten = true; // Prevent session from getting written
                         $sessionInfo = $this->_redis->hMGet($sessionId, ['writes','req']);
-                    } catch (Exception $e) {
+                    } catch (\Exception $e) {
                         $this->_log("$e", LoggerInterface::WARNING);
                     }
                     $this->_log(
