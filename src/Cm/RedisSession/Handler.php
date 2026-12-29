@@ -535,6 +535,10 @@ class Handler implements \SessionHandlerInterface
     #[\ReturnTypeWillChange]
     public function read($sessionId)
     {
+        // session_reset() reads the open session again: give up our own lock first instead of waiting for it
+        if ($this->_hasLock && $sessionId === $this->_readSessionId) {
+            $this->releaseLock($sessionId);
+        }
         // Get lock on session. Increment the "lock" field and if the new value is 1, we have the lock.
         // close() may only act on the lock this read takes, not on one left over from an earlier request
         $this->_readSessionId = $sessionId;
