@@ -27,6 +27,11 @@
   The wait for the break timeout starts over whenever the holder changes or the lock is released and taken again.
 - A lock belongs to the handler that took it, so requests served by threads or coroutines of one process
   (FrankenPHP, Apache worker and event MPMs, Swoole) cannot write or release each other's sessions.
+- Contended waiters are woken promptly via a transient `sess_wake:<id>` list (`LPUSH`/`BLPOP`) whenever a holder
+  writes, releases, closes, or destroys a contended session, while keeping the 500ms heartbeat cadence for zombie
+  detection and rolling deploys. Prompt wakeups require Redis 6+ (with default `hz >= 10` assumed for first-window
+  rolling-deploy timing) and either `phpredis` 6+ or Credis standalone; older servers, `phpredis < 6.0`, or proxies
+  and ACLs that reject `BLPOP` fall back automatically to 500ms sleeps.
 - Only `MAX_CONCURRENCY` processes may be waiting for a lock for the same session or else a ConcurrentConnectionsExceededException will be thrown.
 
 ### Releasing a lock without writing ###

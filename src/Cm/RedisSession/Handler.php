@@ -70,16 +70,24 @@ class Handler implements \SessionHandlerInterface
     const DETECT_ZOMBIES        = 20;
 
     /**
-     * Suffix appended to the prefixed session key for lock-release wakeups.
-     * Keeps the "sess_" prefix so ACLs restricted to "sess_*" allow it.
+     * Prefix used for lock-release wakeup list keys ("sess_wake:<id>").
+     * Keeps the "sess_" prefix so ACLs restricted to "sess_*" allow it, while avoiding
+     * collisions with custom session IDs ending in ":wake".
      */
-    const WAKE_SUFFIX           = ':wake';
+    const WAKE_PREFIX           = 'sess_wake:';
 
     /**
      * Margin in seconds subtracted from BLPOP timeout so Redis serverCron jitter
      * (up to 100ms at default hz=10) cannot push a heartbeat past the 500ms/510ms window.
+     * Assumes Redis default hz >= 10 for first-window rolling-deploy zombie timing.
      */
     const BLPOP_TIMEOUT_MARGIN  = 0.105;
+
+    /**
+     * Upper bound on adaptive BLPOP cron-jitter margin in seconds so a single transient
+     * Redis stall cannot permanently disable BLPOP for the remainder of read().
+     */
+    const BLPOP_MAX_MARGIN      = 0.25;
 
     /**
      * Minimum BLPOP timeout in seconds; shorter remaining waits finish with usleep().
@@ -222,18 +230,36 @@ class Handler implements \SessionHandlerInterface
     protected $_maxConcurrency;
 
     /**
-     * @var float Seconds
+     * Break timeout in SLEEP_TIME attempt units (preserved for subclass compatibility).
+     *
+     * @var int
      */
     protected $_breakAfter;
 
     /**
-     * @var float Seconds
+     * Fail timeout in SLEEP_TIME attempt units (preserved for subclass compatibility).
+     *
+     * @var int
      */
     protected $_failAfter;
 
     /**
+     * Unrounded break timeout in seconds.
+     *
+     * @var float|null
+     */
+    protected $_breakAfterSeconds;
+
+    /**
+     * Unrounded fail timeout in seconds.
+     *
+     * @var float
+     */
+    protected $_failAfterSeconds;
+
+    /**
      * Whether BLPOP lock-release waiting is enabled for this handler.
-     * Disabled automatically if Redis/proxy rejects fractional BLPOP.
+     * Disabled automatically if Redis/proxy permanently rejects fractional BLPOP.
      *
      * @var bool
      */
@@ -241,7 +267,7 @@ class Handler implements \SessionHandlerInterface
 
     /**
      * Whether LPUSH lock-release notifications are enabled for this handler.
-     * Disabled automatically if Redis/ACL rejects LPUSH/LTRIM/EXPIRE.
+     * Disabled automatically if Redis/ACL rejects LPUSH/LTRIM.
      *
      * @var bool
      */
@@ -363,7 +389,7 @@ class Handler implements \SessionHandlerInterface
         $this->_compressionThreshold =  $this->config->getCompressionThreshold() ?: self::DEFAULT_COMPRESSION_THRESHOLD;
         $this->_compressionLibrary =    $this->config->getCompressionLibrary() ?: self::DEFAULT_COMPRESSION_LIBRARY;
         $this->_maxConcurrency =        $this->config->getMaxConcurrency() ?: self::DEFAULT_MAX_CONCURRENCY;
-        $this->_failAfter =             (float)($this->config->getFailAfter() ?: self::DEFAULT_FAIL_AFTER);
+        $this->_failAfterSeconds =      (float)($this->config->getFailAfter() ?: self::DEFAULT_FAIL_AFTER);
         $this->_maxLifetime =           $this->config->getMaxLifetime() ?: self::DEFAULT_MAX_LIFETIME;
         $this->_minLifetime =           $this->config->getMinLifetime() ?: self::DEFAULT_MIN_LIFETIME;
         $this->_useLocking =            ! $this->config->getDisableLocking();
@@ -376,6 +402,9 @@ class Handler implements \SessionHandlerInterface
             );
             $this->_compressionLibrary = self::DEFAULT_COMPRESSION_LIBRARY;
         }
+
+        // Keep legacy attempt-count unit on $_failAfter for subclass compatibility
+        $this->_failAfter = (int) round((1000000 / self::SLEEP_TIME) * $this->_failAfterSeconds);
 
         // Sentinel config
         $sentinelServers =         $this->config->getSentinelServers();
@@ -579,7 +608,10 @@ class Handler implements \SessionHandlerInterface
      */
     protected function _getWakeKey($sessionId)
     {
-        return $sessionId . self::WAKE_SUFFIX;
+        if (strpos($sessionId, self::SESSION_PREFIX) === 0) {
+            $sessionId = substr($sessionId, strlen(self::SESSION_PREFIX));
+        }
+        return self::WAKE_PREFIX . $sessionId;
     }
 
     /**
@@ -600,23 +632,42 @@ class Handler implements \SessionHandlerInterface
     }
 
     /**
-     * Check whether an HMGET ['lock', 'wait'] reply indicates any waiting process.
+     * Clear any sticky phpredis lastError after a failed non-critical command (such as pipelined
+     * LPUSH or BLPOP) so Credis_Client does not re-throw it on the next unrelated Redis call.
+     */
+    protected function _clearPhpRedisLastError()
+    {
+        if (!extension_loaded('redis') || !($this->_redis instanceof \Credis_Client)) {
+            return;
+        }
+        try {
+            $prop = new \ReflectionProperty(\Credis_Client::class, 'redis');
+            $prop->setAccessible(true);
+            $inner = $prop->getValue($this->_redis);
+            if (($inner instanceof \Redis || $inner instanceof \RedisCluster) && method_exists($inner, 'clearLastError')) {
+                $inner->clearLastError();
+            }
+        } catch (\Throwable $ignored) {
+            // Never let error-state cleanup interfere with session operations
+        }
+    }
+
+    /**
+     * Check whether lock/wait counts indicate any waiting process.
      *
-     * @param mixed $lockState
+     * @param mixed $lock
+     * @param mixed $wait
      * @return bool
      */
-    protected function _hasWaiters($lockState)
+    protected function _hasWaiters($lock, $wait)
     {
-        if (!is_array($lockState) || count($lockState) < 2) {
-            return false;
-        }
-        list($lock, $wait) = array_values($lockState);
         return (int) $lock > 1 || (int) $wait > 0;
     }
 
     /**
      * Signal one waiting process that the lock on $sessionId has been released.
      * Bounded to a single token with a short TTL so an unconsumed signal never accumulates.
+     * Sets EXPIRE before LTRIM so a failed LTRIM in non-pipelined Cluster mode cannot leak a TTL-less key.
      *
      * @param string $sessionId Prefixed session ID
      */
@@ -631,18 +682,33 @@ class Handler implements \SessionHandlerInterface
                 $this->_redis->pipeline();
             }
             $this->_redis->lPush($wakeKey, '1');
-            $this->_redis->lTrim($wakeKey, 0, 0);
             $this->_redis->expire($wakeKey, self::WAKE_TTL);
+            $this->_redis->lTrim($wakeKey, 0, 0);
             if ($this->_usePipeline) {
-                $this->_redis->exec();
+                $result = $this->_redis->exec();
+                // Skip $result[1] (EXPIRE), which returns 0/false if a waiter already popped and deleted the list
+                $failed = !is_array($result)
+                    || !array_key_exists(0, $result) || $result[0] === false
+                    || (array_key_exists(2, $result) && $result[2] === false);
+                if ($failed) {
+                    $this->_clearPhpRedisLastError();
+                    $this->_canNotifyLockRelease = false;
+                    $this->_log(
+                        sprintf("Unable to notify lock waiters for ID %s; disabling wake notifications for this handler", $sessionId),
+                        LoggerInterface::NOTICE
+                    );
+                }
             }
         } catch (\Exception $e) {
-            if ($e->getCode() === 0 && preg_match('/^(ERR unknown command|NOPERM)/', $e->getMessage())) {
+            $this->_clearPhpRedisLastError();
+            $isPermanent = $e->getCode() === 0
+                && preg_match('/^(ERR unknown command|NOPERM|ERR .*not supported)/i', $e->getMessage());
+            if ($isPermanent) {
                 $this->_canNotifyLockRelease = false;
             }
             $this->_log(
                 sprintf("Unable to notify lock waiters for ID %s: %s", $sessionId, $e->getMessage()),
-                LoggerInterface::WARNING
+                $isPermanent ? LoggerInterface::NOTICE : LoggerInterface::WARNING
             );
         }
     }
@@ -677,13 +743,18 @@ class Handler implements \SessionHandlerInterface
                 }
                 $overshoot = ($this->_monotonicTime() - $now) - $blpopTimeout;
                 if ($overshoot > $blpopMargin) {
-                    $blpopMargin = $overshoot + 0.01;
+                    $blpopMargin = min(self::BLPOP_MAX_MARGIN, $overshoot + 0.01);
                 }
             } catch (\Exception $e) {
-                $this->_useBlockingPop = false;
+                $this->_clearPhpRedisLastError();
+                $isPermanent = $e->getCode() === 0
+                    && preg_match('/^(ERR unknown command|ERR timeout is not an integer|NOPERM|ERR .*not supported)/i', $e->getMessage());
+                if ($isPermanent) {
+                    $this->_useBlockingPop = false;
+                }
                 $this->_log(
                     sprintf("Unable to wait for lock with BLPOP, falling back to sleep: %s", $e->getMessage()),
-                    LoggerInterface::WARNING
+                    $isPermanent ? LoggerInterface::NOTICE : LoggerInterface::WARNING
                 );
             }
         }
@@ -714,13 +785,15 @@ class Handler implements \SessionHandlerInterface
         $sessionId = self::SESSION_PREFIX.$sessionId;
         $tries = $waiting = $lock = 0;
         $lockPid = $oldLockPid = null;
-        $breakAfter = $this->_getBreakAfter();
+        $breakAfter = $this->_getBreakAfterSeconds();
+        $failAfter = $this->_getFailAfterSeconds();
         $this->_log(sprintf("Attempting to take lock on ID %s", $sessionId));
 
         if (!$this->_useCluster) $this->_redis->select($this->_dbNum);
 
         $timeStart = $this->_monotonicTime();
-        $holderSince = $timeStart; // When we started waiting for the current lock holder
+        $deadline = $timeStart + $breakAfter + $failAfter;
+        $holderSince = $timeStart; // Updated to the first failed lock attempt below
         $heartbeats = $heartbeatLock = 0;
         $heartbeatWindowValid = false;
         $nextHeartbeat = $timeStart;
@@ -731,7 +804,6 @@ class Handler implements \SessionHandlerInterface
             while ($this->_monotonicTime() < $nextHeartbeat) {
                 $released = $this->_waitForLockRelease($sessionId, $nextHeartbeat, $blpopMargin);
                 if ($released) {
-                    $heartbeatWindowValid = false; // A release resets the lock counter, invalidating the zombie window.
                     break;
                 }
             }
@@ -741,34 +813,45 @@ class Handler implements \SessionHandlerInterface
             $oldLock = $lock;
             $lock = $this->_redis->hIncrBy($sessionId, 'lock', 1);
 
-            $now = $this->_monotonicTime();
-            if ($isHeartbeat) {
-                $oldHeartbeatLock = $heartbeatLock;
-                $checkZombies = $heartbeatWindowValid && $heartbeats % self::DETECT_ZOMBIES == 1;
-                $heartbeatLock = $lock;
-                $heartbeatWindowValid = true;
-            }
-
-            // Observe the holder two guarded heartbeats before the break deadline, then on each heartbeat.
-            if ($isHeartbeat && $lock != 1
-                && $now - $timeStart >= $breakAfter - 2 * (self::SLEEP_TIME + 10000) / 1000000
-            ) {
+            // Sample holder pid on every failed heartbeat so non-recipient waiters detect handoffs
+            // even when an early retry masks a counter reset.
+            if ($isHeartbeat && $lock != 1) {
                 $lockPid = $this->_redis->hGet($sessionId, 'pid');
             }
 
             $now = $this->_monotonicTime();
+            $pidChanged = $isHeartbeat && $oldLockPid !== null && $lockPid != $oldLockPid;
 
-            // Restart waiting for the lock when the current holder changes, or when the lock was released or taken
-            // since our last try (the counter only grows between our own increments unless it was reset)
-            if ($tries > 0 && ($released || $lock <= $oldLock || ($oldLockPid !== null && $lockPid != $oldLockPid))) {
+            if ($released) {
+                if ($lock <= $oldLock) {
+                    // Counter actually reset on release/handoff: invalidate the current zombie window.
+                    $heartbeatWindowValid = false;
+                } elseif (!$isHeartbeat) {
+                    // Stale wake token (counter did not reset): account for our extra increment so
+                    // heartbeat 1 can still reclaim leaked wait slots before overload enforcement.
+                    $heartbeatLock++;
+                }
+            }
+
+            if ($isHeartbeat) {
+                $oldHeartbeatLock = $heartbeatLock;
+                $checkZombies = $heartbeatWindowValid && !$pidChanged && $heartbeats % self::DETECT_ZOMBIES == 1;
+                $heartbeatLock = $lock;
+                $heartbeatWindowValid = true;
+            }
+
+            // Start waiting for the current holder on the first failed attempt, and restart whenever
+            // the holder changes or a release/counter reset is observed.
+            if ($tries === 0 || $released || $lock <= $oldLock || $pidChanged) {
                 $holderSince = $now;
             }
 
             // If we got the lock, update with our pid and reset lock and expiration
             $gotLock = $lock == 1; // We actually do have the lock
             if ( ! $gotLock && $isHeartbeat
-                && $now - $holderSince >= $breakAfter // We are done waiting and want to start trying to break it
-                && $oldLockPid !== null                // Require a previous heartbeat's observation
+                && $now < $deadline                     // Do not break a lock after the total break_after + fail_after budget expired
+                && $now - $holderSince >= $breakAfter   // We are done waiting and want to start trying to break it
+                && $oldLockPid !== null                 // Require a previous heartbeat's observation
                 && $oldLockPid == $lockPid              // Nobody else got the lock while we were waiting
             ) {
                 // Take the lock over only if it is still held by the process we waited for
@@ -798,7 +881,7 @@ class Handler implements \SessionHandlerInterface
                 if ($checkZombies) {
                     // Lock shouldn't be less than old lock (another process broke the lock)
                     if ($lock > $oldHeartbeatLock
-                        // Only consecutive heartbeats without an observed release define this window.
+                        // Only consecutive heartbeats without a reset or holder change define this window.
                         && $lock + 1 < $oldHeartbeatLock + $waiting
                     ) {
                         // Reset session to fresh state
@@ -850,7 +933,7 @@ class Handler implements \SessionHandlerInterface
                 $sleepTime += 10000; // sleep + 0.01 seconds before the zombie-waiter check
             }
             // Detect dead lock holder every 20 heartbeats (only works on same node as lock holder)
-            if ($heartbeats % self::DETECT_ZOMBIES == 0) {
+            if ($heartbeats % self::DETECT_ZOMBIES == 0 && $this->_monotonicTime() < $deadline) {
                 $this->_log(
                     sprintf(
                         "Checking for zombies after %.5f seconds of waiting...", ($this->_monotonicTime() - $timeStart)
@@ -874,7 +957,7 @@ class Handler implements \SessionHandlerInterface
                 }
             }
             // Timeout
-            if ($this->_monotonicTime() - $timeStart >= $breakAfter + $this->_failAfter) {
+            if ($this->_monotonicTime() >= $deadline) {
                 $this->_hasLock = false;
                 $this->_log(
                     sprintf(
@@ -899,6 +982,10 @@ class Handler implements \SessionHandlerInterface
                     )
                 );
                 $nextHeartbeat = $this->_monotonicTime() + $sleepTime / 1000000;
+                if ($nextHeartbeat > $deadline) {
+                    $nextHeartbeat = $deadline;
+                    $heartbeatWindowValid = false; // Shortened final window must not evict live wait slots.
+                }
             }
         }
         $this->failedLockAttempts = $tries;
@@ -1064,11 +1151,13 @@ LUA;
             return false;
         }
 
-        // 0 keeps read()'s temporary expiration, for a session that had no TTL (e.g. created by this read)
+        // 0 keeps read()'s temporary expiration (session had no TTL before read());
+        // -1 unlinks a session whose original TTL already elapsed so immediate wakeups cannot revive it.
         $ttl = 0;
         if ($this->_ttlBeforeRead) {
             list($ttlBeforeRead, $readAt) = $this->_ttlBeforeRead;
-            $ttl = max(1, $ttlBeforeRead - (int) ((hrtime(true) - $readAt) / 1000000));
+            $remaining = $ttlBeforeRead - (int) ((hrtime(true) - $readAt) / 1000000);
+            $ttl = $remaining > 0 ? $remaining : -1;
         }
 
         try {
@@ -1077,8 +1166,21 @@ LUA;
 if redis.call('HGET', KEYS[1], 'pid') == ARGV[1] then
     local lock = tonumber(redis.call('HGET', KEYS[1], 'lock') or '0')
     local wait = tonumber(redis.call('HGET', KEYS[1], 'wait') or '0')
-    redis.call('HSET', KEYS[1], 'lock', 0)
     local ttl = tonumber(ARGV[2])
+    if ttl < 0 then
+        if wait > 0 then
+            redis.call('HDEL', KEYS[1], 'data', 'writes', 'pid', 'req')
+            redis.call('HSET', KEYS[1], 'lock', 0)
+            redis.call('EXPIRE', KEYS[1], 60)
+            return 2
+        end
+        redis.call('UNLINK', KEYS[1])
+        if lock > 1 then
+            return 2
+        end
+        return 1
+    end
+    redis.call('HSET', KEYS[1], 'lock', 0)
     if ttl > 0 then
         redis.call('PEXPIRE', KEYS[1], ttl)
     end
@@ -1121,26 +1223,74 @@ LUA;
             $this->_hasLock = false; // Nothing left to release at close()
         }
         $prefixedId = self::SESSION_PREFIX.$sessionId;
-        if ($this->_usePipeline) {
-            $this->_redis->pipeline();
+        if (!$this->_useLocking) {
+            if ($this->_usePipeline) {
+                $this->_redis->pipeline();
+            }
+            if ($this->_dbNum && !$this->_useCluster) {
+                $this->_redis->select($this->_dbNum);
+            }
+            $this->_redis->unlink($prefixedId);
+            if ($this->_usePipeline) {
+                $this->_redis->exec();
+            }
+            return true;
         }
-        $replies = 0;
+
         if ($this->_dbNum && !$this->_useCluster) {
             $this->_redis->select($this->_dbNum);
-            $replies++;
         }
-        $lockState = null;
-        if ($this->_useLocking) {
-            $lockState = $this->_redis->hMGet($prefixedId, array('lock', 'wait'));
-        }
-        $this->_redis->unlink($prefixedId);
-        if ($this->_usePipeline) {
-            $result = $this->_redis->exec();
-            if ($this->_useLocking && is_array($result) && isset($result[$replies])) {
-                $lockState = $result[$replies];
+        // When waiters are queued, clear session fields and reset lock=0 while preserving the wait counter
+        // so every blocked waiter drains in FIFO order instead of driving wait negative and stalling.
+        $script = <<<'LUA'
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return 0
+end
+local lock = tonumber(redis.call('HGET', KEYS[1], 'lock') or '0')
+local wait = tonumber(redis.call('HGET', KEYS[1], 'wait') or '0')
+if wait > 0 then
+    redis.call('HDEL', KEYS[1], 'data', 'writes', 'pid', 'req')
+    redis.call('HSET', KEYS[1], 'lock', 0)
+    redis.call('EXPIRE', KEYS[1], 60)
+    return 2
+end
+redis.call('UNLINK', KEYS[1])
+if lock > 1 then
+    return 2
+end
+return 1
+LUA;
+        $shouldNotify = false;
+        try {
+            $shouldNotify = (int) $this->_redis->eval($script, array($prefixedId), array()) === 2;
+        } catch (\Exception $e) {
+            if ($e->getCode() === 0 && preg_match('/^(ERR unknown command|NOPERM)/', $e->getMessage())) {
+                $this->_clearPhpRedisLastError();
+                $lockVal = $waitVal = 0;
+                $unlinked = false;
+                if ($this->_usePipeline) {
+                    $this->_redis->pipeline();
+                    // Separate HGET commands avoid standalone Credis TypeError on failed pipelined HMGET
+                    $this->_redis->hGet($prefixedId, 'lock');
+                    $this->_redis->hGet($prefixedId, 'wait');
+                    $this->_redis->unlink($prefixedId);
+                    $result = $this->_redis->exec();
+                    if (is_array($result)) {
+                        $lockVal = array_key_exists(0, $result) ? $result[0] : 0;
+                        $waitVal = array_key_exists(1, $result) ? $result[1] : 0;
+                        $unlinked = array_key_exists(2, $result) ? $result[2] : false;
+                    }
+                } else {
+                    $lockVal = $this->_redis->hGet($prefixedId, 'lock');
+                    $waitVal = $this->_redis->hGet($prefixedId, 'wait');
+                    $unlinked = $this->_redis->unlink($prefixedId);
+                }
+                $shouldNotify = $unlinked !== false && (int) $unlinked > 0 && $this->_hasWaiters($lockVal, $waitVal);
+            } else {
+                throw $e;
             }
         }
-        if ($this->_hasWaiters($lockState)) {
+        if ($shouldNotify) {
             $this->_notifyLockReleased($prefixedId);
         }
         return true;
@@ -1338,31 +1488,84 @@ LUA;
     protected function _writeRawSession($id, $data, $lifetime)
     {
         $sessionId = self::SESSION_PREFIX . $id;
+        $encodedData = $this->_encodeData($data);
+        $ttl = min((int)$lifetime, (int)$this->_maxLifetime);
+        $shouldNotify = false;
+
         if ($this->_usePipeline) {
             $this->_redis->pipeline();
-        }
-        $replies = 0;
-        if (!$this->_useCluster) {
-            $this->_redis->select($this->_dbNum);
-            $replies++;
-        }
-        $lockState = null;
-        if ($this->_useLocking) {
-            $lockState = $this->_redis->hMGet($sessionId, array('lock', 'wait'));
-        }
-        $this->_redis->hMSet($sessionId, array(
-                'data' => $this->_encodeData($data),
+            $replies = 0;
+            if (!$this->_useCluster) {
+                $this->_redis->select($this->_dbNum);
+                $replies++;
+            }
+            if ($this->_useLocking) {
+                // Use separate HGET commands in pipelines (standalone Credis throws TypeError on failed pipelined HMGET)
+                $this->_redis->hGet($sessionId, 'lock');
+                $this->_redis->hGet($sessionId, 'wait');
+                $lockIdx = $replies++;
+                $waitIdx = $replies++;
+            }
+            $this->_redis->hMSet($sessionId, array(
+                'data' => $encodedData,
                 'lock' => 0, // 0 so that next lock attempt will get 1
             ));
-        $this->_redis->hIncrBy($sessionId, 'writes', 1);
-        $this->_redis->expire($sessionId, min((int)$lifetime, (int)$this->_maxLifetime));
-        if ($this->_usePipeline) {
+            $hMSetIdx = $replies;
+            $this->_redis->hIncrBy($sessionId, 'writes', 1);
+            $this->_redis->expire($sessionId, $ttl);
             $result = $this->_redis->exec();
-            if ($this->_useLocking && is_array($result) && isset($result[$replies])) {
-                $lockState = $result[$replies];
+            if ($this->_useLocking && is_array($result)) {
+                $mutated = array_key_exists($hMSetIdx, $result) && $result[$hMSetIdx] !== false;
+                $lockVal = array_key_exists($lockIdx, $result) ? $result[$lockIdx] : 0;
+                $waitVal = array_key_exists($waitIdx, $result) ? $result[$waitIdx] : 0;
+                $shouldNotify = $mutated && $this->_hasWaiters($lockVal, $waitVal);
+            }
+        } else {
+            if (!$this->_useCluster) {
+                $this->_redis->select($this->_dbNum);
+            }
+            if ($this->_useLocking) {
+                $script = <<<'LUA'
+local lock = tonumber(redis.call('HGET', KEYS[1], 'lock') or '0')
+local wait = tonumber(redis.call('HGET', KEYS[1], 'wait') or '0')
+redis.call('HMSET', KEYS[1], 'data', ARGV[1], 'lock', 0)
+redis.call('HINCRBY', KEYS[1], 'writes', 1)
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+if lock > 1 or wait > 0 then
+    return 2
+end
+return 1
+LUA;
+                try {
+                    $res = (int) $this->_redis->eval($script, array($sessionId), array($encodedData, $ttl));
+                    $shouldNotify = $res === 2;
+                } catch (\Exception $e) {
+                    if ($e->getCode() === 0 && preg_match('/^(ERR unknown command|NOPERM)/', $e->getMessage())) {
+                        $this->_clearPhpRedisLastError();
+                        $lockVal = $this->_redis->hGet($sessionId, 'lock');
+                        $waitVal = $this->_redis->hGet($sessionId, 'wait');
+                        $mutated = $this->_redis->hMSet($sessionId, array(
+                            'data' => $encodedData,
+                            'lock' => 0,
+                        ));
+                        $this->_redis->hIncrBy($sessionId, 'writes', 1);
+                        $this->_redis->expire($sessionId, $ttl);
+                        $shouldNotify = $mutated !== false && $this->_hasWaiters($lockVal, $waitVal);
+                    } else {
+                        throw $e;
+                    }
+                }
+            } else {
+                $this->_redis->hMSet($sessionId, array(
+                    'data' => $encodedData,
+                    'lock' => 0,
+                ));
+                $this->_redis->hIncrBy($sessionId, 'writes', 1);
+                $this->_redis->expire($sessionId, $ttl);
             }
         }
-        if ($this->_hasWaiters($lockState)) {
+
+        if ($shouldNotify) {
             $this->_notifyLockReleased($sessionId);
         }
     }
@@ -1410,18 +1613,50 @@ LUA;
     }
 
     /**
-     * Get break time in seconds, calculated later than other config settings due to requiring session name to be set
+     * Get break time in SLEEP_TIME attempt units, calculated later than other config settings due to
+     * requiring session name to be set. Kept in attempt units for subclass compatibility.
      *
-     * @return float
+     * @return int
      */
     protected function _getBreakAfter()
     {
         // Has break after already been calculated? Only fetch from config once, then reuse variable.
         if (!$this->_breakAfter) {
             // Fetch relevant setting from config using session name
-            $this->_breakAfter = (float)($this->config->getBreakAfter() ?: self::DEFAULT_BREAK_AFTER);
+            $this->_breakAfterSeconds = (float)($this->config->getBreakAfter() ?: self::DEFAULT_BREAK_AFTER);
+            // Use sleep time multiplier so break time is in seconds
+            $this->_breakAfter = (int)round((1000000 / self::SLEEP_TIME) * $this->_breakAfterSeconds);
         }
 
         return $this->_breakAfter;
+    }
+
+    /**
+     * Get break time in seconds, honoring any subclass override of _getBreakAfter() or $_breakAfter.
+     *
+     * @return float
+     */
+    protected function _getBreakAfterSeconds()
+    {
+        $attempts = $this->_getBreakAfter();
+        if ($this->_breakAfterSeconds !== null
+            && $attempts === (int) round((1000000 / self::SLEEP_TIME) * $this->_breakAfterSeconds)
+        ) {
+            return $this->_breakAfterSeconds;
+        }
+        return (float) ($attempts * (self::SLEEP_TIME / 1000000));
+    }
+
+    /**
+     * Get fail time in seconds, honoring any subclass modification of $_failAfter.
+     *
+     * @return float
+     */
+    protected function _getFailAfterSeconds()
+    {
+        if ($this->_failAfter === (int) round((1000000 / self::SLEEP_TIME) * $this->_failAfterSeconds)) {
+            return $this->_failAfterSeconds;
+        }
+        return (float) ($this->_failAfter * (self::SLEEP_TIME / 1000000));
     }
 }
