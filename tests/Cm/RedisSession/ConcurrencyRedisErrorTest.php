@@ -16,7 +16,7 @@ class ConcurrencyRedisErrorTest extends TestCase
         $redis = $this->getMockBuilder(\Credis_Client::class)
             ->disableOriginalConstructor()
             ->onlyMethods(array('select'))
-            ->addMethods(array('hIncrBy', 'hGet'))
+            ->addMethods(array('hIncrBy', 'hGet', 'blPop'))
             ->getMock();
         $redis->method('hGet')->willReturn('1');
         $locks = 1;
