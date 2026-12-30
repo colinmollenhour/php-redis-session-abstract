@@ -657,8 +657,6 @@ class Handler implements \SessionHandlerInterface
 
                 $pid = $this->_redis->hGet($sessionId, 'pid');
                 if ($pid && ! $this->_pidExists($pid)) {
-                    // Allow a live process to get the lock
-                    $this->_redis->hSet($sessionId, 'lock', 0);
                     $this->_log(
                         sprintf(
                             "Detected zombie process (%s) for %s (%s waiting)",
@@ -666,7 +664,11 @@ class Handler implements \SessionHandlerInterface
                         ),
                         LoggerInterface::INFO
                     );
-                    continue;
+                    // Take the lock over from the dead process, unless another waiter or a new request got it first
+                    if ($this->_breakLock($sessionId, $pid)) {
+                        $this->_hasLock = true;
+                        break;
+                    }
                 }
             }
             // Timeout
